@@ -6,12 +6,14 @@ The output is made from files of the manufacturer on the phone it is for, and st
 The manufacturer keeps a tuning file for each camera. This script reads them and writes <sensor>-model.yaml, what is
 the same for all phones of the kind. What belongs to the single camera module (in its EEPROM) is not part of it.
 
-    camera-tuning.py <folder with the original files> <output folder>
+    camera-tuning.py <folder with the original files> <output folder> [<firmware folder>]
 
 The files are searched below the first folder and only read. An output file is replaced as a whole and only with complete
 data, after an error the old one stays.
 
-Only tuning files with a known checksum are taken (SOURCES). The place of every value has been checked with them;
+With a firmware folder it also gets bu24218.bin, the program of the image stabiliser of the main camera.
+
+Only files with a known checksum are taken (SOURCES, STABILISER_SOURCES). The place of every value has been checked with them;
 for another version that has to be done again.
 
 The layout of the container follows go-chromatix2libcamera (MIT license, see LICENSE), adapted to the older format of
@@ -37,6 +39,18 @@ SOURCES = {
     "imx376": ("com.qti.tuned.semco_imx376k.bin", "b2c7721c549fc279a39e728104753581d1d4500fc740089ce5dc9332a07149fa"),
     "imx371": ("com.qti.tuned.oflim_imx371.bin", "2b2dc4cf7c8160fe6ff8fda8754ec69c5718d676d6f88617ec9128defaa78f1f"),
 }
+
+# The program of the image stabiliser, a BU24218. It is in the files of both kinds of camera modules, one is enough: name,
+# checksum and place. Each of its bytes takes four there.
+STABILISER = "bu24218.bin"
+STABILISER_SOURCES = (
+    ("com.qti.sensormodule.liteon_imx519_lc898217xc_actuator.bin",
+     "615e3463f3e4abc1a8500062481123c8e5a7637c8f064d14e7c3ea616810fbde", 0xEBB05),
+    ("com.qti.sensormodule.liteon_imx519_sa3103_actuator.bin",
+     "5f793fe127b08a4d09abc8c716d13c9a2aca278d4af0bfed3adc080abac21617", 0xEBB21),
+)
+# Its parts: address in the memory of the stabiliser and size
+STABILISER_PARTS = ((0x0000, 0x854), (0x1C00, 0x1C0))
 
 
 class Unusable(Exception):
@@ -1413,7 +1427,7 @@ def replace(path, content):
     folder, name = os.path.split(path)
     temporary = os.path.join(folder, ".%s.new" % name)
     try:
-        with open(temporary, "w", encoding="utf-8") as f:
+        with open(temporary, "wb") as f:
             f.write(content)
             f.flush()
             os.fchmod(f.fileno(), 0o644)
@@ -1436,59 +1450,93 @@ def output_path(folder, sensor):
     return os.path.join(folder, sensor + "-model.yaml")
 
 
-def find(folder):
+def find(folder, names):
     """The places of the original files, anywhere below the folder"""
-    names = {name: sensor for sensor, (name, _) in SOURCES.items()}
-    found = {sensor: [] for sensor in SOURCES}
+    found = {name: [] for name in names}
     for place, folders, files in os.walk(folder):
         folders.sort()
-        for name in names.keys() & set(files):
-            found[names[name]].append(os.path.join(place, name))
+        for name in found.keys() & set(files):
+            found[name].append(os.path.join(place, name))
     return found
 
 
-def export(sensor, paths, folder):
-    """Returns whether something has been written"""
-    name, checksum = SOURCES[sensor]
+def read_known(name, checksum, paths):
     if not paths:
         raise Unusable("%s not found" % name)
-    output, mark = output_path(folder, sensor), (EXPORT, checksum)
     for path in paths:
         with open(path, "rb") as f:
             data = f.read()
         if hashlib.sha256(data).hexdigest() == checksum:
-            break
-    else:
-        raise Unusable("%s is of another version, it has to be checked first" % paths[0])
+            return data
+    raise Unusable("%s is of another version, it has to be checked first" % paths[0])
+
+
+def update(path, content):
+    """Returns whether something has been written"""
     try:
-        content = tuning(mark, model(Container(data), sensor))
+        with open(path, "rb") as f:
+            if f.read() == content:
+                return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    replace(path, content)
+    return True
+
+
+def export(sensor, found, path):
+    name, checksum = SOURCES[sensor]
+    data = read_known(name, checksum, found[name])
+    try:
+        content = tuning((EXPORT, checksum), model(Container(data), sensor))
     except Unusable:
         raise
     except Exception as e:
         raise Unusable("unexpected content: %r" % e) from e
-    try:
-        with open(output, encoding="utf-8") as f:
-            if f.read() == content:
-                return False
-    except (OSError, UnicodeDecodeError):
-        pass
-    os.makedirs(folder, exist_ok=True)
-    replace(output, content)
-    return True
+    return update(path, content.encode())
+
+
+def stabiliser(data, place):
+    """Each part follows its address and size, big endian"""
+    content = b""
+    for address, size in STABILISER_PARTS:
+        values = struct.unpack_from("<%dI" % size, data, place)
+        expect(max(values) < 0x100, "program of the image stabiliser")
+        content += struct.pack(">2H", address, size) + bytes(values)
+        place += 4 * size
+    return content
+
+
+def export_stabiliser(found, path):
+    errors = []
+    for name, checksum, place in STABILISER_SOURCES:
+        try:
+            data = read_known(name, checksum, found[name])
+        except (Unusable, OSError) as e:
+            errors.append(str(e))
+            continue
+        return update(path, stabiliser(data, place))
+    raise Unusable("; ".join(errors))
 
 
 def main(args):
-    if len(args) != 2 or args[0].startswith("-"):
+    if len(args) not in (2, 3) or args[0].startswith("-"):
         print(__doc__, file=sys.stderr)
         return 2
     if not os.path.isdir(args[0]):
         print("no folder: " + args[0], file=sys.stderr)
         return 2
+    names = [name for name, _ in SOURCES.values()]
+    if args[2:]:
+        names += [name for name, _, _ in STABILISER_SOURCES]
+    found = find(args[0], names)
+    work = [(output_path(args[1], sensor), lambda path, sensor=sensor: export(sensor, found, path)) for sensor in SOURCES]
+    if args[2:]:
+        work.append((os.path.join(args[2], STABILISER), lambda path: export_stabiliser(found, path)))
     failed = 0
-    for sensor, paths in find(args[0]).items():
-        output = output_path(args[1], sensor)
+    for output, make in work:
         try:
-            print("%s %s" % (output, "written" if export(sensor, paths, args[1]) else "is up to date"))
+            print("%s %s" % (output, "written" if make(output) else "is up to date"))
         except (Unusable, OSError, MemoryError) as e:
             print("%s not written: %s" % (output, e), file=sys.stderr)
             failed = 1
