@@ -26,7 +26,7 @@ import struct
 import sys
 
 # Goes up when the files get other content.
-EXPORT = 1
+EXPORT = 2
 
 # The version of the format, "version" in the tuning files libcamera brings
 FORMAT = 1
@@ -543,7 +543,7 @@ def focus(file, sensor):
         expect(enabled == 1, "focus filter")
         both = [round(x * 16384) for x in c]
         return {"luma": areas[49:52], "horizontalIir": both, "verticalIir": both, "shift": [areas[251 - 207 + start]] * 2,
-                "threshold": [threshold] * 2, "coring": areas[207:224], "gain": gain}
+                "threshold": [threshold] * 2, "coring": areas[start : start + 17], "gain": gain}
 
     out["filter"], out["darkFilter"] = filters(207), filters(304)
     out["darkGain"], out["darkHysteresis"] = FOCUS["darkGain"], FOCUS["darkHysteresis"]
